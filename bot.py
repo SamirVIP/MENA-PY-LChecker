@@ -29,6 +29,7 @@ import shutil
 import tempfile
 import time
 from collections import OrderedDict
+from urllib.parse import quote
 from datetime import datetime, time as dtime, timezone
 from functools import wraps
 from pathlib import Path
@@ -129,8 +130,8 @@ DATA_DIR, DATA_DIR_NOTE = _pick_data_dir()
 MAX_COMBINATIONS = _env_int("MAX_COMBINATIONS", 10_000_000)   # per run
 CONCURRENCY = _env_int("CONCURRENCY", 1000)                  # maximum simultaneous requests (auto-adjusts)
 PROCESSES = _env_int("PROCESSES", 0) or None                 # 0 = automatic
-CONNECT_TIMEOUT = _env_float("CONNECT_TIMEOUT", 8.0)
-TOTAL_TIMEOUT = _env_float("TOTAL_TIMEOUT", 15.0)
+CONNECT_TIMEOUT = _env_float("CONNECT_TIMEOUT", 6.0)
+TOTAL_TIMEOUT = _env_float("TOTAL_TIMEOUT", 12.0)
 ATTEMPTS = _env_int("ATTEMPTS", 3)
 
 MAX_ALERTS_PER_RUN = _env_int("MAX_ALERTS_PER_RUN", 500)     # 0 = unlimited (the results file always has ALL)
@@ -282,7 +283,8 @@ def _read_json(path: Path, default):
 def save_settings(chat_id: int):
     st = chat_state[chat_id]
     (chat_dir(chat_id) / "settings.json").write_text(
-        json.dumps({"interval": st["interval_minutes"], "notify": st["notify_mode"]}), encoding="utf-8")
+        json.dumps({"interval": st["interval_minutes"], "notify": st["notify_mode"],
+                    "source": st.get("source", "own")}), encoding="utf-8")
 
 
 def save_history(chat_id: int):
@@ -304,12 +306,15 @@ def get_state(chat_id: int) -> dict:
         settings = _read_json(d / "settings.json", {})
         blocked = _read_json(d / "blocklist.json", {})
         notify = settings.get("notify", "all")
+        source = settings.get("source", "own")
         chat_state[chat_id] = {
             "words": checker.read_lines(d / "wordlist.txt")[0],
             "links": checker.read_lines(d / "linklist.txt")[0],
             "history": _read_json(d / "found_history.json", {}),
             "blocked": blocked if isinstance(blocked, dict) else {},     # url -> time blocked
             "notify_mode": notify if notify in ("all", "new") else "all",
+            "source": source if source in ("own", "mena") else "own",    # lists the LAST check used (/autocheck repeats it)
+            "mena_warned": False,
             "interval_minutes": settings.get("interval"),
             "run": None,
             "run_kind": None,
@@ -524,6 +529,7 @@ class Notifier:
         self.suppressed_cap = 0
         self.suppressed_known = 0
         self.failed: list[str] = []
+        self.delivered: set[str] = set()
         self.parse_error = False
         self.prefetched = 0
         self.prefetch_tasks: set[asyncio.Task] = set()
@@ -570,6 +576,7 @@ class Notifier:
             try:
                 if await self.deliver(url, meta, known, task):
                     self.sent += 1
+                    self.delivered.add(url)
                 else:
                     self.failed.append(url)
                 await asyncio.sleep(self.pace)
@@ -696,6 +703,40 @@ async def progress_loop(run: checker.CheckRun, msg, chat_id: int):
             last = text
 
 
+async def send_failed_links(bot, chat_id: int, urls: list[str]) -> bool:
+    """Plain-text fallback for working links that could not be sent with their picture."""
+    if not urls:
+        return True
+    batches, cur, size = [], [], 0
+    for u in urls:
+        line = f"<code>{ui.e(u)}</code>"
+        if cur and size + len(line) > 3300:
+            batches.append(cur)
+            cur, size = [], 0
+        cur.append(line)
+        size += len(line) + 1
+    if cur:
+        batches.append(cur)
+    ok = True
+    for i, batch in enumerate(batches):
+        text = (f"⚠️ <b>{len(urls):,} working link(s) could not be sent with a picture</b>\n\n" if i == 0 else "") + "\n".join(batch)
+        sent = False
+        for _ in range(3):
+            try:
+                await bot.send_message(chat_id=chat_id, text=text, parse_mode=HTML, link_preview_options=NO_PREVIEW)
+                sent = True
+                break
+            except RetryAfter as e:
+                await asyncio.sleep(retry_seconds(e))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Could not send the fallback link list")
+                break
+        ok = ok and sent
+    return ok
+
+
 async def send_text_file(bot, chat_id: int, path: Path, caption: str):
     for _ in range(2):
         try:
@@ -770,18 +811,6 @@ async def run_check_session(bot, chat_id: int, kind: str, progress_msg=None, wor
         stats.add(chat_id, checks=1, combos=run.processed, found=len(run.found), unverified=run.unverified_count,
                   seconds=el, best_speed=(run.processed / el if el > 0 else 0),
                   auto_cycles=1 if (kind == "auto" and not run.cancelled) else 0)
-        if found_urls and not run.suspicious:
-            now = time.time()
-            for url in found_urls:
-                lm = (run.found_meta.get(url) or {}).get("lm")
-                entry = state["history"].setdefault(url, {"first": now, "lm": lm})
-                if lm:
-                    entry["lm"] = lm
-            try:
-                save_history(chat_id)
-            except Exception:
-                logger.exception("Could not save history")
-
         # ---- final report ----
         extra = []
         if notifier.suppressed_cap:
@@ -795,7 +824,7 @@ async def run_check_session(bot, chat_id: int, kind: str, progress_msg=None, wor
             extra.append(f"Still sending {notifier.pending:,} working-link message(s) - "
                          "the file below already contains all of them.")
         summary = ui.summary_card(run, extra, tz)
-        problem = bool(run.aborted or run.crashed or run.errors)
+        problem = bool(run.aborted or run.crashed or run.errors or (kind == "auto" and run.unverified_count))
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
         if kind == "manual":
@@ -811,7 +840,7 @@ async def run_check_session(bot, chat_id: int, kind: str, progress_msg=None, wor
             await send_text_file(bot, chat_id, p,
                                  f"📎 All {len(found_urls):,} working link(s) from this check · newest first · {tz.label}")
 
-        if run.unverified_count and kind == "manual":
+        if run.unverified_count:
             p = workdir / f"unverified_links_{stamp}.txt"
             written = run.write_unverified(p)
             note = f"⚠️ {run.unverified_count:,} link(s) could not be verified (network/server errors)."
@@ -820,10 +849,30 @@ async def run_check_session(bot, chat_id: int, kind: str, progress_msg=None, wor
             await send_text_file(bot, chat_id, p, note)
 
         await notifier.drain(stop_sending)
-        stats.add(chat_id, alerts=notifier.sent)
         if notifier.failed:
-            logger.warning("%d link message(s) could not be delivered individually (they are in the results file)",
-                           len(notifier.failed))
+            logger.warning("%d link message(s) could not be delivered individually", len(notifier.failed))
+            if not stop_sending():
+                # never lose a working link: whatever could not go out with its picture goes out as text
+                todo = [u for u in notifier.failed if u not in state["blocked"]]
+                if await send_failed_links(bot, chat_id, todo):
+                    notifier.delivered.update(todo)
+
+        # history = links that really reached the chat (a link cut by the alert cap, a failed send or a
+        # cancelled run stays "new", so /notify new can never swallow it)
+        if found_urls and not run.suspicious:
+            now = time.time()
+            for url in found_urls:
+                if url not in notifier.delivered and url not in state["history"]:
+                    continue
+                lm = (run.found_meta.get(url) or {}).get("lm")
+                entry = state["history"].setdefault(url, {"first": now, "lm": lm})
+                if lm:
+                    entry["lm"] = lm
+            try:
+                save_history(chat_id)
+            except Exception:
+                logger.exception("Could not save history")
+        stats.add(chat_id, alerts=notifier.sent)
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -1034,6 +1083,9 @@ async def check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     total = checker.count_combinations(state["links"], state["words"])
+    if state["source"] != "own":
+        state["source"] = "own"                  # /autocheck now repeats THIS check
+        save_settings(chat_id)
     state["busy"] = True
     state["pending_cancel"] = False
     try:
@@ -1204,14 +1256,73 @@ async def test_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ---------- /checkmena (the lists shipped with the bot) ----------
 
+# Where /checkmena reads its two files from. Set MENA_REPO (e.g. "yourname/your-repo") and the bot downloads
+# wordlist.txt + linklist.txt from GitHub on EVERY /checkmena - push new files and the next run uses them.
+# MENA_REPO empty -> falls back to the two files next to bot.py.
+_repo = os.getenv("MENA_REPO", "").strip()
+for _p in ("https://github.com/", "http://github.com/", "github.com/"):
+    if _repo.lower().startswith(_p):
+        _repo = _repo[len(_p):]
+MENA_REPO = _repo.removesuffix(".git").strip("/")
+MENA_BRANCH = os.getenv("MENA_BRANCH", "main").strip() or "main"
+MENA_DIR = os.getenv("MENA_DIR", "").strip().strip("/")        # optional sub-folder inside the repo
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()           # only needed if the repo is private
+
 BUNDLE_DIR = Path(__file__).resolve().parent
 MENA_WORDS = BUNDLE_DIR / "wordlist.txt"
 MENA_LINKS = BUNDLE_DIR / "linklist.txt"
 
 
+async def _fetch_github(name: str) -> bytes:
+    path = f"{MENA_DIR}/{name}" if MENA_DIR else name
+    tries = [
+        (f"https://api.github.com/repos/{MENA_REPO}/contents/{quote(path)}?ref={quote(MENA_BRANCH)}",
+         {"Accept": "application/vnd.github.raw+json"}),
+        (f"https://raw.githubusercontent.com/{MENA_REPO}/{quote(MENA_BRANCH)}/{quote(path)}?t={int(time.time())}", {}),
+    ]
+    base = {"User-Agent": "python-url-checker-bot"}
+    if GITHUB_TOKEN:
+        base["Authorization"] = f"token {GITHUB_TOKEN}"
+    last = "unknown error"
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as sess:
+        for url, extra in tries:
+            try:
+                async with sess.get(url, headers={**base, **extra}) as r:
+                    if r.status == 200:
+                        data = await r.read()
+                        if len(data) > MAX_UPLOAD_BYTES:
+                            raise RuntimeError(f"{name} is bigger than 20 MB")
+                        return data
+                    last = f"HTTP {r.status}"
+            except asyncio.CancelledError:
+                raise
+            except RuntimeError:
+                raise
+            except Exception as e:
+                last = type(e).__name__
+    raise RuntimeError(f"{name}: {last}")
+
+
+def _parse_list(raw: bytes) -> list[str]:
+    with tempfile.TemporaryDirectory() as tmp:
+        f = Path(tmp) / "list.txt"
+        f.write_bytes(raw)
+        return checker.read_lines(f)[0]
+
+
+async def _load_mena_lists() -> tuple[list[str], list[str], str]:
+    """(words, links, where they came from)."""
+    if MENA_REPO:
+        w_raw, l_raw = await asyncio.gather(_fetch_github("wordlist.txt"), _fetch_github("linklist.txt"))
+        return _parse_list(w_raw), _parse_list(l_raw), f"GitHub · {MENA_REPO}@{MENA_BRANCH}"
+    words = (await asyncio.to_thread(checker.read_lines, MENA_WORDS))[0]
+    links = (await asyncio.to_thread(checker.read_lines, MENA_LINKS))[0]
+    return words, links, "bot folder"
+
+
 @gated("check")
 async def checkmena_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Check the wordlist.txt + linklist.txt that sit next to bot.py (not the user's own uploads)."""
+    """Check the wordlist.txt + linklist.txt from the GitHub repo (MENA_REPO) - not the user's own uploads."""
     chat_id = update.effective_chat.id
     msg = update.effective_message
     state = get_state(chat_id)
@@ -1219,11 +1330,18 @@ async def checkmena_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if state["busy"]:
         await say(msg, ui.warn("Already running", "A check is already running.", "<i>Use /cancel to stop it first.</i>"))
         return
-    words = (await asyncio.to_thread(checker.read_lines, MENA_WORDS))[0]
-    links = (await asyncio.to_thread(checker.read_lines, MENA_LINKS))[0]
+    try:
+        words, links, source = await _load_mena_lists()
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        hint = ("<i>Check MENA_REPO / MENA_BRANCH. A private repo also needs GITHUB_TOKEN.</i>" if MENA_REPO
+                else "<i>Set MENA_REPO, or keep both files next to bot.py.</i>")
+        await say(msg, ui.warn("Could not load the lists", f"<code>{ui.e(str(e)[:200])}</code>", hint))
+        return
     if not words or not links:
-        await say(msg, ui.warn("Built-in lists missing",
-                               "<code>wordlist.txt</code> and <code>linklist.txt</code> must sit in the same folder as <code>bot.py</code>."))
+        await say(msg, ui.warn("Lists are empty", f"Source: <code>{ui.e(source)}</code>",
+                               "<i>Both <code>wordlist.txt</code> and <code>linklist.txt</code> need at least one line.</i>"))
         return
     problem = _check_ready(state, words, links)
     if problem:
@@ -1231,13 +1349,17 @@ async def checkmena_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     total = checker.count_combinations(links, words)
+    if state["source"] != "mena":
+        state["source"] = "mena"                 # /autocheck now repeats THIS check (lists re-loaded every cycle)
+        save_settings(chat_id)
     state["busy"] = True
     state["pending_cancel"] = False
     try:
         progress_msg = await say(msg, ui.notice(
             "🚀", "STARTING CHECKMENA",
             f"🔗 <code>{len(links):,}</code> links × 📝 <code>{len(words):,}</code> words = <b>{total:,}</b> combinations",
-            "<i>Built-in lists · your own uploaded lists are untouched · /cancel to stop.</i>"))
+            f"📡 <code>{ui.e(source)}</code>",
+            "<i>Your own lists are untouched · /autocheck N repeats this check · /cancel to stop.</i>"))
     except Exception:
         state["busy"] = False
         raise
@@ -1310,8 +1432,34 @@ def blocklist_view(chat_id: int, page: int) -> tuple[str, InlineKeyboardMarkup |
 
 @gated(UPLOAD_PERMS, cmd="blocklist")
 async def blocklist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text, markup = blocklist_view(update.effective_chat.id, 0)
-    await say(update.effective_message, text, markup)
+    chat_id = update.effective_chat.id
+    msg = update.effective_message
+    if context.args and context.args[0].lower() == "all":
+        if not store.is_admin(update.effective_user.id):
+            await say(msg, ui.warn("Admins only", "Only an admin can block every sent link at once."))
+            return
+        state = get_state(chat_id)
+        urls = list(state["history"])                      # every link that was sent so far
+        run = state["run"]
+        if run is not None:
+            urls += list(run.found)                        # + what the running check has found already
+        now = time.time()
+        added = 0
+        for u in dict.fromkeys(urls):
+            if u not in state["blocked"]:
+                state["blocked"][u] = now
+                added += 1
+        state["history"].clear()
+        save_blocklist(chat_id)
+        save_history(chat_id)
+        await say(msg, ui.notice(
+            "🚫", "ALL SENT LINKS BLOCKED", f"<b>{added:,}</b> link(s) added to the blocklist "
+            f"(<b>{len(state['blocked']):,}</b> in total).", "",
+            "From now on the bot only sends links that are <b>new</b>.",
+            "<i>/blocklist shows them and lets you remove any.</i>"))
+        return
+    text, markup = blocklist_view(chat_id, 0)
+    await say(msg, text, markup)
 
 
 async def blk_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1459,11 +1607,29 @@ async def autocheck_job(context: ContextTypes.DEFAULT_TYPE):
     if state["busy"]:
         stats.add(chat_id, skipped=1)          # previous check still running - never overlap
         return
-    if _check_ready(state):
+    words = links = None
+    if state["source"] == "mena":              # the last check was /checkmena -> repeat it (fresh lists every cycle)
+        try:
+            words, links, _src = await _load_mena_lists()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("Auto-check could not load the MENA lists: %s", e)
+            if not state["mena_warned"]:
+                state["mena_warned"] = True
+                try:
+                    await context.bot.send_message(chat_id=chat_id, parse_mode=HTML, text=ui.warn(
+                        "Auto-check could not load the lists", f"<code>{ui.e(str(e)[:200])}</code>",
+                        "<i>It will try again next cycle.</i>"))
+                except Exception:
+                    pass
+            return
+        state["mena_warned"] = False
+    if _check_ready(state, words, links):
         return
     state["busy"] = True
     state["pending_cancel"] = False
-    await run_check_session(context.bot, chat_id, "auto", None)
+    await run_check_session(context.bot, chat_id, "auto", None, words, links)
 
 
 async def heartbeat_job(context: ContextTypes.DEFAULT_TYPE):
@@ -1503,7 +1669,16 @@ async def autocheck_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not (MIN_AUTOCHECK_MINUTES <= minutes <= MAX_AUTOCHECK_MINUTES):
         await say(msg, ui.warn("Out of range", f"Please choose between <b>{MIN_AUTOCHECK_MINUTES}</b> and <b>{MAX_AUTOCHECK_MINUTES}</b> minutes."))
         return
-    problem = _check_ready(state)
+    words = links = None
+    if state["source"] == "mena":
+        try:
+            words, links, _src = await _load_mena_lists()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            await say(msg, ui.warn("Could not load the MENA lists", f"<code>{ui.e(str(e)[:200])}</code>"))
+            return
+    problem = _check_ready(state, words, links)
     if problem:
         await say(msg, problem)
         return
@@ -1511,7 +1686,10 @@ async def autocheck_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state["interval_minutes"] = minutes
     save_settings(chat_id)
     schedule_autocheck(context.job_queue, chat_id, minutes)
-    await say(msg, ui.autocheck_on_card(minutes, state["notify_mode"]))
+    card = ui.autocheck_on_card(minutes, state["notify_mode"])
+    if state["source"] == "mena":
+        card += "\n\n📡 Repeating the <b>/checkmena</b> check (the lists are re-loaded every cycle)"
+    await say(msg, card)
 
 
 @gated("autocheck")
@@ -1952,7 +2130,7 @@ async def daily_reset_job(context: ContextTypes.DEFAULT_TYPE):
 
 BASE_COMMANDS = [
     ("start", "Welcome & setup"), ("help", "All your commands"), ("check", "Check all links with all words"),
-    ("checkmena", "Check the built-in MENA lists"), ("blocklist", "Manage blocked links"),
+    ("checkmena", "Check the MENA lists from GitHub"), ("blocklist", "Manage blocked links"),
     ("cancel", "Cancel the running check"), ("addword", "Add words & check only those"), ("test", "Inspect one link"),
     ("found", "Links found so far"), ("autocheck", "Re-check automatically"), ("status", "Live status"),
     ("stats", "Today's statistics"), ("country", "Change country / time zone"), ("id", "Show IDs"),
