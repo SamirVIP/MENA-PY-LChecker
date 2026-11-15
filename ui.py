@@ -187,7 +187,7 @@ def access_changed_card(rec: dict, ctx_text: str, access: str) -> str:
 
 CMD_DOCS: dict[str, list[tuple[str, str]]] = {
     "check": [("/check", "Check every link with every word"),
-              ("/checkmena", "Check the built-in wordlist + linklist"),
+              ("/checkmena", "Check the GitHub wordlist + linklist (/autocheck repeats it)"),
               ("/cancel", "Stop a running check")],
     "addword": [("/addword Word1 Word2", "Add words & check only those")],
     "test": [("/test LINK", "Inspect one link in detail")],
@@ -247,6 +247,7 @@ def help_card(keys: list[str], admin: bool, limit: int, uploads: bool) -> str:
             "<b>🚫 Blocklist</b>",
             "• Press <b>🚫 Put in blocklist</b> under a found link — it is never sent again",
             "• <code>/blocklist</code> — see blocked links and remove them",
+            "• <code>/blocklist all</code> — admin: block every link sent so far, only new ones are sent after",
         ]
     for key in PERMISSIONS:
         if key in keys:
