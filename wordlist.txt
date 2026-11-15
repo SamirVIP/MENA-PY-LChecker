@@ -16,10 +16,7 @@ AO
 AP
 AQ
 AR
-US
-BM
 AS
-JS
 AT
 AU
 AV
@@ -574,6 +571,7 @@ VX
 VY
 VZ
 WA
+WB
 WC
 WD
 WE
@@ -676,9 +674,6 @@ ZW
 ZX
 ZY
 ZZ
-SA
-JS
-TU
 AAA
 AAB
 AAC
@@ -15022,6 +15017,10 @@ VFN
 VFO
 VFP
 VFQ
+TopB01icon
+TopB02icon
+TopB01
+TopB02
 VFR
 VFS
 VFT
